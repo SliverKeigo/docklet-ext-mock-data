@@ -1,0 +1,50 @@
+{
+  "id": "mock-data",
+  "name": "测试数据生成器 (Mock Data)",
+  "description": "根据表结构和字段语义（ID / 邮箱 / 手机 / 姓名 / 金额 / 日期 / JSON 等）按方言安全生成批量 INSERT 测试 SQL",
+  "version": "0.1.0",
+  "apiVersion": "0.1.0",
+  "executable": "docklet-ext-mock-data",
+  "commands": [
+    {
+      "id": "generate-inserts",
+      "label": "生成测试数据 SQL…",
+      "description": "按当前表字段类型与长度约束生成批量 INSERT 测试脚本（不会直接写入数据库）",
+      "slot": "table",
+      "display": "dialog",
+      "inputs": ["tableMetadata"],
+      "options": [
+        {
+          "key": "rowCount",
+          "label": "生成行数",
+          "type": "select",
+          "default": "20",
+          "choices": [
+            { "value": "10", "label": "10 行" },
+            { "value": "20", "label": "20 行" },
+            { "value": "50", "label": "50 行" },
+            { "value": "100", "label": "100 行" }
+          ]
+        },
+        {
+          "key": "nullRate",
+          "label": "可空列 NULL 比例",
+          "type": "select",
+          "default": "10",
+          "choices": [
+            { "value": "0", "label": "0%（全填值）" },
+            { "value": "10", "label": "10%" },
+            { "value": "25", "label": "25%" }
+          ]
+        },
+        {
+          "key": "seed",
+          "label": "随机种子",
+          "type": "text",
+          "default": "42"
+        }
+      ]
+    }
+  ],
+  "settings": []
+}
