@@ -117,6 +117,7 @@ impl Rng {
 fn quote_ident(name: &str, dialect: &str) -> String {
     match dialect {
         "mysql" => format!("`{}`", name.replace('`', "``")),
+        "mssql" => format!("[{}]", name.replace(']', "]]")),
         "oracle" => {
             let simple = !name.is_empty()
                 && name.bytes().enumerate().all(|(i, b)| {
@@ -131,6 +132,8 @@ fn quote_ident(name: &str, dialect: &str) -> String {
 fn quote_string(s: &str, dialect: &str) -> String {
     if dialect == "mysql" {
         format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+    } else if dialect == "mssql" && !s.is_ascii() {
+        format!("N'{}'", s.replace('\'', "''"))
     } else {
         format!("'{}'", s.replace('\'', "''"))
     }
@@ -190,11 +193,12 @@ fn gen_value(col: &ColumnInput, row_idx: usize, rng: &mut Rng, dialect: &str, nu
     let lower_name = col.name.to_lowercase();
 
     // 1. Binary types
-    if matches!(base.as_str(), "BLOB" | "BYTEA" | "RAW" | "VARBINARY" | "BINARY") {
+    if matches!(base.as_str(), "BLOB" | "BYTEA" | "RAW" | "VARBINARY" | "BINARY" | "IMAGE") {
         let hex = format!("{:08X}", rng.next_u64() as u32);
         return match dialect {
             "oracle" => format!("HEXTORAW('{hex}')"),
             "postgres" => format!("'\\x{}'::bytea", hex.to_lowercase()),
+            "mssql" => format!("0x{hex}"),
             _ => format!("X'{hex}'"),
         };
     }
@@ -238,7 +242,10 @@ fn gen_value(col: &ColumnInput, row_idx: usize, rng: &mut Rng, dialect: &str, nu
         };
     }
 
-    // 4. JSON / JSONB
+    // 4. JSON / JSONB / UUID
+    if base == "UNIQUEIDENTIFIER" || base == "UUID" {
+        return quote_string(&gen_uuid(rng), dialect);
+    }
     if base == "JSON" || base == "JSONB" || lower_name.contains("json") || lower_name.contains("payload") {
         let tag = rng.pick(STATUSES);
         let raw = format!(r#"{{"seq":{},"tag":"{tag}"}}"#, row_idx + 1);
@@ -252,7 +259,9 @@ fn gen_value(col: &ColumnInput, row_idx: usize, rng: &mut Rng, dialect: &str, nu
         || base.starts_with("DECIMAL")
         || base.starts_with("FLOAT")
         || base.starts_with("DOUBLE")
-        || base == "REAL";
+        || base == "REAL"
+        || base == "MONEY"
+        || base == "SMALLMONEY";
     if is_numeric {
         let scale = p2.unwrap_or(0);
         let precision = p1.unwrap_or(10);
@@ -262,7 +271,7 @@ fn gen_value(col: &ColumnInput, row_idx: usize, rng: &mut Rng, dialect: &str, nu
             let v = if col.primary_key { (row_idx as u64 + 1).min(max_int) } else { (1 + rng.range(50.min(max_int as usize))) as u64 };
             return v.to_string();
         }
-        if scale > 0 || base.starts_with("FLOAT") || base.starts_with("DOUBLE") || base == "REAL" || lower_name.contains("price") || lower_name.contains("amount") || lower_name.contains("salary") {
+        if scale > 0 || base.starts_with("FLOAT") || base.starts_with("DOUBLE") || base == "REAL" || base == "MONEY" || base == "SMALLMONEY" || lower_name.contains("price") || lower_name.contains("amount") || lower_name.contains("salary") {
             let cap = max_int.min(99_999) as usize;
             let whole = 1 + rng.range(cap.max(1));
             let dec_scale = if scale > 0 { scale.min(4) } else { 2 };
@@ -434,7 +443,7 @@ mod tests {
 
     #[test]
     fn generates_deterministic_dialect_accurate_inserts_respecting_lengths() {
-        for dialect in ["oracle", "postgres", "mysql", "sqlite"] {
+        for dialect in ["oracle", "postgres", "mysql", "mssql", "sqlite"] {
             let req_json = json!({
                 "dialect": dialect,
                 "options": { "rowCount": "10", "nullRate": "0", "seed": "7" },
@@ -466,6 +475,39 @@ mod tests {
             if dialect == "mysql" {
                 assert!(s1.contains("`app`.`users`"));
             }
+            if dialect == "mssql" {
+                assert!(s1.contains("[app].[users]"));
+            }
         }
+    }
+
+    #[test]
+    fn generates_mssql_specific_types_cleanly() {
+        let req_json = json!({
+            "dialect": "mssql",
+            "options": { "rowCount": "3", "nullRate": "0", "seed": "42" },
+            "data": {
+                "sourceTable": {
+                    "schema": "dbo",
+                    "table": "Orders",
+                    "dialect": "mssql",
+                    "columns": [
+                        { "name": "OrderGuid", "dataType": "UNIQUEIDENTIFIER", "nullable": false, "primaryKey": true },
+                        { "name": "Payload", "dataType": "VARBINARY(MAX)", "nullable": false, "primaryKey": false },
+                        { "name": "Total", "dataType": "MONEY", "nullable": false, "primaryKey": false },
+                        { "name": "IsPaid", "dataType": "BIT", "nullable": false, "primaryKey": false },
+                        { "name": "CreatedAt", "dataType": "DATETIME2(3)", "nullable": false, "primaryKey": false }
+                    ]
+                }
+            }
+        });
+        let resp = handle(serde_json::from_value(req_json).unwrap());
+        assert!(resp.ok);
+        let ExtView::Sql { sql, .. } = &resp.views[0];
+        assert!(sql.contains("INSERT INTO [dbo].[Orders] ([OrderGuid], [Payload], [Total], [IsPaid], [CreatedAt])"));
+        assert!(sql.contains("0x"));
+        assert!(sql.contains("'2026-"));
+        assert_eq!(quote_string("你好", "mssql"), "N'你好'");
+        assert_eq!(quote_string("hello", "mssql"), "'hello'");
     }
 }
