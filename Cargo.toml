@@ -1,6 +1,6 @@
 [package]
 name = "docklet-ext-mock-data"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Optional smart mock-data INSERT SQL generator extension for Docklet"

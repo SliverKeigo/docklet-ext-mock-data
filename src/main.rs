@@ -121,7 +121,11 @@ fn quote_ident(name: &str, dialect: &str) -> String {
         "oracle" => {
             let simple = !name.is_empty()
                 && name.bytes().enumerate().all(|(i, b)| {
-                    b.is_ascii_uppercase() || b == b'_' || (i > 0 && (b.is_ascii_digit() || b == b'$' || b == b'#'))
+                    if i == 0 {
+                        b.is_ascii_uppercase()
+                    } else {
+                        b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'$' | b'#')
+                    }
                 });
             if simple { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
         }
@@ -190,6 +194,7 @@ fn gen_value(col: &ColumnInput, row_idx: usize, rng: &mut Rng, dialect: &str, nu
     }
 
     let (base, p1, p2) = parse_type_params(&col.data_type);
+    let first_word = base.split_whitespace().next().unwrap_or("");
     let lower_name = col.name.to_lowercase();
 
     // 1. Binary types
@@ -212,12 +217,12 @@ fn gen_value(col: &ColumnInput, row_idx: usize, rng: &mut Rng, dialect: &str, nu
                 _ => if flag { "1" } else { "0" }.into(),
             };
         }
-        if base.starts_with("TINYINT") || base.starts_with("INT") || base.starts_with("NUMBER") || base == "BIT" {
+        if matches!(first_word, "TINYINT" | "SMALLINT" | "INT" | "INTEGER" | "BIGINT" | "NUMBER" | "BIT") {
             return if flag { "1" } else { "0" }.into();
         }
     }
 
-    // 3. Date & Timestamp types
+    // 3. Date, Time & Timestamp types
     if base.contains("TIMESTAMP") || base.contains("DATETIME") {
         let month = 1 + rng.range(12);
         let day = 1 + rng.range(28);
@@ -241,6 +246,13 @@ fn gen_value(col: &ColumnInput, row_idx: usize, rng: &mut Rng, dialect: &str, nu
             quote_string(&d, dialect)
         };
     }
+    if base == "TIME" || base.starts_with("TIME ") {
+        let hh = rng.range(24);
+        let mm = rng.range(60);
+        let ss = rng.range(60);
+        let t = format!("{hh:02}:{mm:02}:{ss:02}");
+        return quote_string(&t, dialect);
+    }
 
     // 4. JSON / JSONB / UUID
     if base == "UNIQUEIDENTIFIER" || base == "UUID" {
@@ -252,39 +264,92 @@ fn gen_value(col: &ColumnInput, row_idx: usize, rng: &mut Rng, dialect: &str, nu
         return quote_string(&clamp_chars(&raw, p1), dialect);
     }
 
-    // 5. Numeric types
-    let is_numeric = base.contains("INT")
-        || base.starts_with("NUMBER")
-        || base.starts_with("NUMERIC")
-        || base.starts_with("DECIMAL")
-        || base.starts_with("FLOAT")
-        || base.starts_with("DOUBLE")
-        || base == "REAL"
-        || base == "MONEY"
-        || base == "SMALLMONEY";
+    // 5. Numeric types (exact integer match excludes INTERVAL and POINT)
+    let is_tinyint = first_word == "TINYINT";
+    let is_smallint = matches!(first_word, "SMALLINT" | "INT2");
+    let is_int = matches!(
+        first_word,
+        "INT"
+            | "INTEGER"
+            | "TINYINT"
+            | "SMALLINT"
+            | "MEDIUMINT"
+            | "BIGINT"
+            | "INT2"
+            | "INT4"
+            | "INT8"
+            | "INT16"
+            | "INT32"
+            | "INT64"
+            | "SERIAL"
+            | "SMALLSERIAL"
+            | "BIGSERIAL"
+    );
+    let is_numeric = is_int
+        || first_word.starts_with("NUMBER")
+        || first_word.starts_with("NUMERIC")
+        || first_word.starts_with("DECIMAL")
+        || first_word.starts_with("FLOAT")
+        || first_word.starts_with("DOUBLE")
+        || base.starts_with("BINARY_FLOAT")
+        || base.starts_with("BINARY_DOUBLE")
+        || first_word == "REAL"
+        || first_word == "MONEY"
+        || first_word == "SMALLMONEY";
     if is_numeric {
         let scale = p2.unwrap_or(0);
         let precision = p1.unwrap_or(10);
-        let int_digits = precision.saturating_sub(scale).clamp(1, 9);
-        let max_int: u64 = 10u64.pow(int_digits as u32).saturating_sub(1).max(1);
-        if col.primary_key || lower_name == "id" || lower_name.ends_with("_id") {
-            let v = if col.primary_key { (row_idx as u64 + 1).min(max_int) } else { (1 + rng.range(50.min(max_int as usize))) as u64 };
+        let int_digits = if scale > 0 {
+            precision.saturating_sub(scale).min(9)
+        } else {
+            precision.clamp(1, 9)
+        };
+        let mut max_int: u64 = if int_digits == 0 {
+            0
+        } else {
+            10u64.pow(int_digits as u32).saturating_sub(1).max(1)
+        };
+        if is_tinyint {
+            max_int = max_int.min(127);
+        } else if is_smallint {
+            max_int = max_int.min(30_000);
+        }
+        if scale == 0 && (col.primary_key || lower_name == "id" || lower_name.ends_with("_id")) {
+            let v = if col.primary_key { (row_idx as u64 + 1).min(max_int) } else { (1 + rng.range(50.min(max_int as usize).max(1))) as u64 };
             return v.to_string();
         }
-        if scale > 0 || base.starts_with("FLOAT") || base.starts_with("DOUBLE") || base == "REAL" || base == "MONEY" || base == "SMALLMONEY" || lower_name.contains("price") || lower_name.contains("amount") || lower_name.contains("salary") {
-            let cap = max_int.min(99_999) as usize;
-            let whole = 1 + rng.range(cap.max(1));
+        if scale > 0
+            || base.starts_with("FLOAT")
+            || base.starts_with("DOUBLE")
+            || base.starts_with("BINARY_FLOAT")
+            || base.starts_with("BINARY_DOUBLE")
+            || first_word == "REAL"
+            || first_word == "MONEY"
+            || first_word == "SMALLMONEY"
+            || (!is_int && (lower_name.contains("price") || lower_name.contains("amount") || lower_name.contains("salary")))
+        {
+            let whole = if int_digits == 0 {
+                0
+            } else {
+                let cap = max_int.min(99_999) as usize;
+                1 + rng.range(cap.max(1))
+            };
             let dec_scale = if scale > 0 { scale.min(4) } else { 2 };
             let frac_mod = 10usize.pow(dec_scale as u32);
             let frac = rng.range(frac_mod);
             return format!("{whole}.{frac:0width$}", width = dec_scale);
         }
+        if is_tinyint {
+            let v = rng.range((max_int as usize).min(127) + 1);
+            return v.to_string();
+        }
+        let default_cap = if is_smallint { 30_000usize } else { 10_000usize };
         let cap = if lower_name.contains("age") {
             65usize.min(max_int as usize)
         } else if lower_name.contains("qty") || lower_name.contains("count") {
             500usize.min(max_int as usize)
         } else {
-            10_000usize.min(max_int as usize)
+            default_cap.min(max_int as usize)
         };
         let v = 1 + rng.range(cap.max(1));
         return v.to_string();
@@ -509,5 +574,42 @@ mod tests {
         assert!(sql.contains("'2026-"));
         assert_eq!(quote_string("你好", "mssql"), "N'你好'");
         assert_eq!(quote_string("hello", "mssql"), "'hello'");
+    }
+
+    #[test]
+    fn handles_time_tinyint_smallint_decimal_4_4_interval_and_oracle_underscore_ident() {
+        let mut rng = Rng::from_seed_str("99");
+
+        // TIME emits 'HH:MM:SS'
+        let time_col = ColumnInput { name: "open_at".into(), data_type: "TIME".into(), nullable: false, primary_key: false };
+        let tv = gen_value(&time_col, 0, &mut rng, "postgres", 0);
+        assert!(tv.starts_with('\'') && tv.ends_with('\'') && tv.len() == 10 && &tv[3..4] == ":" && &tv[6..7] == ":", "got {tv}");
+
+        // TINYINT stays within 0..=127 and SMALLINT stays within 1..=30000 across many rows
+        let tiny_col = ColumnInput { name: "flag_lvl".into(), data_type: "TINYINT".into(), nullable: false, primary_key: false };
+        let small_col = ColumnInput { name: "rank_no".into(), data_type: "SMALLINT".into(), nullable: false, primary_key: false };
+        for i in 0..50 {
+            let tv: i64 = gen_value(&tiny_col, i, &mut rng, "mysql", 0).parse().unwrap();
+            assert!((0..=127).contains(&tv), "TINYINT overflow: {tv}");
+            let sv: i64 = gen_value(&small_col, i, &mut rng, "mysql", 0).parse().unwrap();
+            assert!((1..=30_000).contains(&sv), "SMALLINT overflow: {sv}");
+        }
+
+        // DECIMAL(4,4) must emit 0.xxxx (< 1.0) without overflowing precision
+        let dec_col = ColumnInput { name: "ratio".into(), data_type: "DECIMAL(4,4)".into(), nullable: false, primary_key: false };
+        for i in 0..20 {
+            let dv = gen_value(&dec_col, i, &mut rng, "postgres", 0);
+            assert!(dv.starts_with("0.") && dv.len() == 6, "DECIMAL(4,4) must be 0.xxxx, got {dv}");
+        }
+
+        // INTERVAL and POINT must NOT be matched as numeric integers
+        let iv_col = ColumnInput { name: "duration".into(), data_type: "INTERVAL".into(), nullable: false, primary_key: false };
+        let pt_col = ColumnInput { name: "coord".into(), data_type: "POINT".into(), nullable: false, primary_key: false };
+        assert!(gen_value(&iv_col, 0, &mut rng, "postgres", 0).starts_with('\''));
+        assert!(gen_value(&pt_col, 0, &mut rng, "postgres", 0).starts_with('\''));
+
+        // Oracle identifier starting with underscore must be double-quoted
+        assert_eq!(quote_ident("_ID", "oracle"), "\"_ID\"");
+        assert_eq!(quote_ident("ID", "oracle"), "ID");
     }
 }
