@@ -2,7 +2,7 @@
   "id": "mock-data",
   "name": "测试数据生成器 (Mock Data)",
   "description": "根据表结构和字段语义（ID / 邮箱 / 手机 / 姓名 / 金额 / 日期 / JSON 等）按方言安全生成批量 INSERT 测试 SQL",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "apiVersion": "0.1.0",
   "executable": "docklet-ext-mock-data",
   "commands": [
